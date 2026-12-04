@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import copy
+import io
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import msoffcrypto
 from lxml import etree
+from msoffcrypto.format.ooxml import OOXMLFile
 from pptx import Presentation
 from pptx.opc.package import XmlPart
 
@@ -138,6 +141,64 @@ def _drop_empty_runs(par):
             par.remove(r)
 
 
+class PasswordRequired(Exception):
+    """Файл защищён паролем, а пароль не указан."""
+
+
+class WrongPassword(Exception):
+    """Указан неверный пароль."""
+
+
+OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def is_password_protected(path: str | Path) -> bool:
+    with open(path, "rb") as f:
+        return f.read(8) == OLE_MAGIC
+
+
+def read_package(path: str | Path, password: str | None = None) -> io.BytesIO:
+    """Содержимое .pptx в памяти; защищённый паролем файл расшифровывается (на диск ничего не пишется)."""
+    data = Path(path).read_bytes()
+    if data[:8] != OLE_MAGIC:
+        if data[:2] != b"PK":
+            raise ValueError("Это не презентация .pptx (возможно, старый формат .ppt — пересохраните файл как .pptx).")
+        return io.BytesIO(data)
+    try:
+        office = msoffcrypto.OfficeFile(io.BytesIO(data))
+        encrypted = office.is_encrypted()
+    except Exception:
+        raise ValueError(
+            "Файл защищён способом, который программа не поддерживает "
+            "(например, меткой конфиденциальности или IRM). Снимите защиту и попробуйте снова."
+        ) from None
+    if not encrypted:
+        raise ValueError("Это не презентация .pptx (возможно, старый формат .ppt — пересохраните файл как .pptx).")
+    if not password:
+        raise PasswordRequired()
+    out = io.BytesIO()
+    try:
+        office.load_key(password=password)
+        office.decrypt(out)
+    except Exception as e:
+        if "password" in str(e).lower() or "key" in str(e).lower() or "verif" in str(e).lower():
+            raise WrongPassword("Неверный пароль.") from None
+        raise ValueError(
+            "Файл защищён способом, который программа не поддерживает "
+            "(например, меткой конфиденциальности или IRM). Снимите защиту и попробуйте снова."
+        ) from None
+    out.seek(0)
+    return out
+
+
+def write_package(data: bytes, path: str | Path, password: str | None = None):
+    if password:
+        buf = io.BytesIO()
+        OOXMLFile(io.BytesIO(data)).encrypt(password, buf)
+        data = buf.getvalue()
+    Path(path).write_bytes(data)
+
+
 class WrongKeyError(Exception):
     pass
 
@@ -161,9 +222,10 @@ def _shape_name(el) -> tuple[str, bool]:
 
 
 class Document:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, password: str | None = None):
         self.path = Path(path)
-        self.prs = Presentation(str(path))
+        self.password = password
+        self.prs = Presentation(read_package(path, password))
         self.package = self.prs.part.package
         self._roots: dict[str, tuple] = {}  # partname -> (part, root, is_xml_part)
         self.items: list[Item] = []
@@ -476,11 +538,13 @@ class Document:
         return rep
 
     # ---------------------------------------------------------------- сохранение
-    def save(self, path: str | Path):
+    def save(self, path: str | Path, password: str | None = None):
         for part, root, is_xml in self._roots.values():
             if not is_xml:
                 part.blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-        self.prs.save(str(path))
+        buf = io.BytesIO()
+        self.prs.save(buf)
+        write_package(buf.getvalue(), path, password)
 
 
 def find_all(items: list[Item], needle: str, ignore_case: bool = True) -> dict[str, list[tuple[int, int]]]:

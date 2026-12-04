@@ -2,3 +2,4 @@ python-pptx==1.0.2
 lxml>=5.0
 cryptography>=43
 PySide6-Essentials==6.9.3
+msoffcrypto-tool==6.1.0

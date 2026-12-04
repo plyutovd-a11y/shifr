@@ -10,13 +10,13 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
+    QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
     QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 from . import __version__, crypto
-from .document import Document, WrongKeyError, find_all, output_path
+from .document import Document, PasswordRequired, WrongKeyError, WrongPassword, find_all, output_path
 
 ID_ROLE = Qt.UserRole + 1
 MARK_BG = QColor("#ffe08a")
@@ -27,6 +27,42 @@ def error_box(parent, title: str, exc: BaseException):
     box = QMessageBox(QMessageBox.Critical, title, msg, parent=parent)
     box.setDetailedText("".join(traceback.format_exception(exc)))
     box.exec()
+
+
+def open_document(parent, path: Path) -> Document | None:
+    """Открывает .pptx; для защищённого файла спрашивает пароль (повторно — при ошибке)."""
+    password = None
+    prompt = f"Файл защищён паролем:\n{path.name}\n\nВведите пароль:"
+    while True:
+        try:
+            return Document(path, password)
+        except PasswordRequired:
+            pass
+        except WrongPassword:
+            prompt = f"Неверный пароль для файла:\n{path.name}\n\nПопробуйте ещё раз:"
+        except Exception as e:
+            error_box(parent, "Не удалось открыть файл", e)
+            return None
+        password, ok = QInputDialog.getText(parent, "Пароль", prompt, QLineEdit.Password)
+        if not ok:
+            return None
+
+
+def ask_new_password(parent) -> str | None:
+    """Новый пароль с подтверждением. None — пользователь отказался."""
+    while True:
+        p1, ok = QInputDialog.getText(parent, "Пароль", "Пароль для расшифрованной презентации:", QLineEdit.Password)
+        if not ok:
+            return None
+        if not p1:
+            QMessageBox.information(parent, "Shifr", "Пароль не может быть пустым.")
+            continue
+        p2, ok = QInputDialog.getText(parent, "Пароль", "Повторите пароль:", QLineEdit.Password)
+        if not ok:
+            return None
+        if p1 == p2:
+            return p1
+        QMessageBox.warning(parent, "Shifr", "Пароли не совпадают.")
 
 
 def mono_font(size: int = 11) -> QFont:
@@ -225,10 +261,8 @@ class EncryptTab(QWidget):
             self.load(Path(path))
 
     def load(self, path: Path):
-        try:
-            doc = Document(path)
-        except Exception as e:
-            error_box(self, "Не удалось открыть файл", e)
+        doc = open_document(self, path)
+        if doc is None:
             return
         self.path, self.doc, self.sel = path, doc, {}
         self.file_label.setText(str(path))
@@ -437,7 +471,7 @@ class EncryptTab(QWidget):
 
     # ---------------------------------------------------------- действия
     def _encrypted_doc(self, key):
-        doc = Document(self.path)  # свежая копия, чтобы не портить исходное состояние
+        doc = Document(self.path, self.doc.password)  # свежая копия, чтобы не портить исходное состояние
         rep = doc.encrypt(self._active_selection(), key, self.cb_notes.isChecked(), self.cb_alt.isChecked())
         return doc, rep
 
@@ -489,6 +523,12 @@ class EncryptTab(QWidget):
             error_box(self, "Не удалось зашифровать", e)
             return
         rep.warnings.insert(0, f"Зашифровано фрагментов: {rep.fragments}.")
+        if self.doc.password:
+            rep.warnings.insert(
+                1,
+                "Исходный файл был защищён паролем. Зашифрованная копия сохранена без пароля, "
+                "чтобы её мог открыть ИИ. При расшифровке можно снова поставить пароль.",
+            )
         KeyDialog(key.to_string(), out, rep.warnings, self).exec()
         del key
 
@@ -498,6 +538,7 @@ class DecryptTab(QWidget):
     def __init__(self):
         super().__init__()
         self.path: Path | None = None
+        self.password: str | None = None
         lay = QVBoxLayout(self)
 
         r = QHBoxLayout()
@@ -527,6 +568,9 @@ class DecryptTab(QWidget):
         r2.addWidget(b2)
         lay.addLayout(r2)
 
+        self.cb_protect = QCheckBox("Защитить расшифрованную презентацию паролем")
+        lay.addWidget(self.cb_protect)
+
         self.b_go = QPushButton("Расшифровать и сохранить…")
         self.b_go.clicked.connect(self.run)
         lay.addWidget(self.b_go, alignment=Qt.AlignRight)
@@ -548,7 +592,10 @@ class DecryptTab(QWidget):
             self.load(Path(path))
 
     def load(self, path: Path):
-        self.path = path
+        doc = open_document(self, path)  # проверяем, что файл открывается, и запоминаем пароль
+        if doc is None:
+            return
+        self.path, self.password = path, doc.password
         self.file_label.setText(str(path))
         if not self.backup_edit.text():
             stem = path.stem
@@ -589,7 +636,7 @@ class DecryptTab(QWidget):
             vault = None
             if self.backup_edit.text().strip():
                 vault = crypto.vault_load(key, Path(self.backup_edit.text().strip()).read_bytes())
-            doc = Document(self.path)
+            doc = Document(self.path, self.password)
             rep = doc.decrypt(key, vault)
         except WrongKeyError as e:
             QMessageBox.warning(self, "Shifr", str(e))
@@ -604,12 +651,19 @@ class DecryptTab(QWidget):
         if Path(out).resolve() == self.path.resolve():
             QMessageBox.warning(self, "Shifr", "Нельзя перезаписывать исходный файл. Выберите другое имя.")
             return
+        password = None
+        if self.cb_protect.isChecked():
+            password = ask_new_password(self)
+            if password is None:
+                return
         try:
-            doc.save(out)
+            doc.save(out, password)
         except Exception as e:
             error_box(self, "Не удалось сохранить", e)
             return
         self._show_report(rep, Path(out))
+        if password:
+            self.summary.setText(self.summary.text() + "\nФайл защищён паролем.")
 
     def _show_report(self, rep, out: Path):
         ok = rep.restored - sum(1 for d in rep.damaged if d["from_backup"])

@@ -226,3 +226,30 @@ def test_marker_parts_are_tiny(src, tmp_path):
                 else:
                     big += 1
     assert small > 0 and big == 0
+
+
+def test_password_protected(src, tmp_path):
+    from shifr.document import PasswordRequired, WrongPassword, write_package
+    prot = tmp_path / "prot.pptx"
+    write_package(src.read_bytes(), prot, "Секрет-123")
+    with pytest.raises(PasswordRequired):
+        Document(prot)
+    with pytest.raises(WrongPassword):
+        Document(prot, "не тот")
+    doc = Document(prot, "Секрет-123")
+    key = crypto.Key.generate()
+    doc.encrypt(select_secrets(doc), key)
+    enc = tmp_path / "prot.enc.pptx"
+    doc.save(enc)  # для ИИ — без пароля
+    assert enc.read_bytes()[:2] == b"PK"
+    d = Document(enc)
+    d.decrypt(key)
+    dec = tmp_path / "prot.dec.pptx"
+    d.save(dec, "новый")
+    with pytest.raises(PasswordRequired):
+        Document(dec)
+    assert texts_doc(Document(dec, "новый")) == texts(src)
+
+
+def texts_doc(doc):
+    return [it.text for it in doc.visible_items(False)]
